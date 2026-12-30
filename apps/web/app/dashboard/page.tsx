@@ -1,435 +1,273 @@
 "use client";
-import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
-import {
-  Check,
-  ChevronLeft,
-  ChevronRight,
-  ClipboardCheck,
-  ExternalLink,
-  LoaderCircle,
-  LogOut,
-  RefreshCw,
-  Search,
-  X,
-} from "lucide-react";
-import { Alert, Button, Textarea } from "@/components/ui";
-import { api, readUser, signOut } from "@/lib/api";
-type Status = "PENDING" | "APPROVED" | "REJECTED";
-type Project = {
-  id: string;
-  name: string;
-  repoUrl: string;
-  liveUrl: string | null;
-  description: string;
-  status: Status;
-  reviewNote: string | null;
-  createdAt: string;
-  student: { id: string; name: string; email: string };
-};
-type Stats = {
-  total: number;
-  pending: number;
-  approved: number;
-  rejected: number;
-};
-const style: Record<Status, string> = {
-  PENDING: "bg-amber-50 text-amber-700 ring-amber-200",
-  APPROVED: "bg-emerald-50 text-emerald-700 ring-emerald-200",
-  REJECTED: "bg-rose-50 text-rose-700 ring-rose-200",
-};
+
+import { useEffect, useState } from "react";
+import { Header } from "@/components/Header";
+import { ProjectLinks } from "@/components/ProjectLinks";
+import { Button, Field, Mark, Problem } from "@/components/ui";
+import { Waiting } from "@/components/Waiting";
+import { api, messageOf } from "@/lib/api";
+import { day, STATUS_NAMES, type MentorProject, type Status } from "@/lib/projects";
+import { useUser } from "@/lib/useUser";
+
+type Filter = Status | "ALL";
+type Stats = Record<"total" | "pending" | "approved" | "rejected", number>;
+
+const FILTERS: [Filter, string, keyof Stats][] = [
+  ["PENDING", STATUS_NAMES.PENDING, "pending"],
+  ["APPROVED", STATUS_NAMES.APPROVED, "approved"],
+  ["REJECTED", STATUS_NAMES.REJECTED, "rejected"],
+  ["ALL", "All", "total"],
+];
+
+interface List {
+  /** The filter and page this list belongs to. */
+  of: string;
+  projects: MentorProject[];
+  pages: number;
+}
+
 export default function DashboardPage() {
-  const router = useRouter();
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [stats, setStats] = useState<Stats>({
-    total: 0,
-    pending: 0,
-    approved: 0,
-    rejected: 0,
-  });
-  const [status, setStatus] = useState<"ALL" | Status>("ALL");
+  const user = useUser("MENTOR");
+  return user && <Desk name={user.name} />;
+}
+
+function Desk({ name }: { name: string }) {
+  const [filter, setFilter] = useState<Filter>("PENDING");
   const [page, setPage] = useState(1);
-  const [totalPages, setTotalPages] = useState(1);
-  const [total, setTotal] = useState(0);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [reviewing, setReviewing] = useState<string | null>(null);
-  const [note, setNote] = useState("");
-  const [busyId, setBusyId] = useState("");
-  const [message, setMessage] = useState("");
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError("");
-    try {
-      const [projectData, statData] = await Promise.all([
-        api<{
-          projects: Project[];
-          pagination: { page: number; totalPages: number; total: number };
-        }>(
-          "/projects?" +
-            new URLSearchParams({ page: String(page), limit: "8", status }),
-          {},
-        ),
-        api<{ stats: Stats }>("/projects/stats"),
-      ]);
-      setProjects(projectData.projects);
-      setTotalPages(projectData.pagination.totalPages);
-      setTotal(projectData.pagination.total);
-      setStats(statData.stats);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Unable to load dashboard.");
-    } finally {
-      setLoading(false);
-    }
-  }, [page, status]);
+  const [reload, setReload] = useState(0);
+  const [stats, setStats] = useState<Stats | null>(null);
+  const [list, setList] = useState<List | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  /** The project someone chose. Without one, wide screens show the first of the list. */
+  const [openId, setOpenId] = useState<string | null>(null);
+  const [done, setDone] = useState<string | null>(null);
+
+  const wanted = `${filter} ${page}`;
   useEffect(() => {
-    if (!localStorage.getItem("pr_token")) {
-      router.replace("/login");
-      return;
+    let left = false;
+    Promise.all([
+      api<{ projects: MentorProject[]; pagination: { totalPages: number } }>(
+        `/projects?status=${filter}&page=${page}&limit=10`,
+      ),
+      api<{ stats: Stats }>("/projects/stats"),
+    ])
+      .then(([{ projects, pagination }, counts]) => {
+        if (left) return;
+        setStats(counts.stats);
+        // The last project of the last page was just reviewed.
+        if (page > pagination.totalPages) setPage(pagination.totalPages);
+        else setList({ of: `${filter} ${page}`, projects, pages: pagination.totalPages });
+      })
+      .catch((error) => !left && setProblem(messageOf(error)));
+    return () => {
+      left = true;
+    };
+  }, [filter, page, reload]);
+
+  const shown = list?.of === wanted ? list : null;
+  const projects = shown?.projects ?? [];
+  const open = projects.find(({ id }) => id === openId) ?? projects[0];
+
+  const show = (nextFilter: Filter, nextPage: number) => {
+    setFilter(nextFilter);
+    setPage(nextPage);
+    setOpenId(null);
+    setProblem(null);
+    setDone(null);
+  };
+  const refresh = () => {
+    setProblem(null);
+    setReload(reload + 1);
+  };
+  const reviewed = (project: MentorProject) => {
+    setDone(`${project.name} is ${STATUS_NAMES[project.status].toLowerCase()}.`);
+    if (list && filter === "PENDING") {
+      const at = projects.findIndex(({ id }) => id === project.id);
+      const rest = projects.filter(({ id }) => id !== project.id);
+      setList({ ...list, projects: rest });
+      setOpenId((rest[at] ?? rest[0])?.id ?? null);
+    } else if (list) {
+      setList({ ...list, projects: projects.map((old) => (old.id === project.id ? project : old)) });
     }
-    const u = readUser();
-    if (u?.role === "STUDENT") {
-      router.replace("/submit");
-      return;
-    }
-    void load();
-  }, [router, load]);
-  async function review(id: string, nextStatus: "APPROVED" | "REJECTED") {
-    setBusyId(id);
-    setError("");
-    setMessage("");
-    try {
-      await api(`/projects/${id}/review`, {
-        method: "PATCH",
-        body: JSON.stringify({ status: nextStatus, reviewNote: note }),
-      });
-      setReviewing(null);
-      setNote("");
-      setMessage(`Project ${nextStatus.toLowerCase()} successfully.`);
-      await load();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Review action failed.");
-    } finally {
-      setBusyId("");
-    }
-  }
-  const cards = [
-    {
-      label: "Total submissions",
-      value: stats.total,
-      detail: "All submitted projects",
-      color: "bg-indigo-50 text-indigo-600",
-    },
-    {
-      label: "Awaiting review",
-      value: stats.pending,
-      detail: "Need your attention",
-      color: "bg-amber-50 text-amber-600",
-    },
-    {
-      label: "Approved",
-      value: stats.approved,
-      detail: "Successfully reviewed",
-      color: "bg-emerald-50 text-emerald-600",
-    },
-    {
-      label: "Rejected",
-      value: stats.rejected,
-      detail: "Feedback provided",
-      color: "bg-rose-50 text-rose-600",
-    },
-  ];
+    refresh();
+    window.scrollTo(0, 0);
+  };
+
   return (
-    <main className="min-h-screen">
-      <header className="border-b border-slate-200 bg-white">
-        <div className="mx-auto flex max-w-7xl items-center justify-between px-5 py-4 sm:px-8">
-          <Link href="/" className="flex items-center gap-2 font-bold">
-            <span className="grid h-9 w-9 place-items-center rounded-xl bg-indigo-600 text-white">
-              <ClipboardCheck size={19} />
-            </span>
-            ProjectReview{" "}
-            <span className="hidden rounded-md bg-indigo-50 px-2 py-1 text-xs font-semibold text-indigo-600 sm:inline">
-              MENTOR
-            </span>
-          </Link>
-          <div className="flex items-center gap-3">
-            <span className="hidden text-sm text-slate-500 sm:inline">
-              Mentor workspace
-            </span>
-            <Button variant="secondary" onClick={signOut}>
-              <LogOut size={16} /> Sign out
+    <>
+      <Header name={name} />
+      <main className="mx-auto max-w-6xl px-4 pb-16">
+        <div className={openId ? "hidden md:block" : ""}>
+          <h1 className="text-3xl md:text-4xl">Projects to review</h1>
+          <div role="group" aria-label="Show" className="mt-4 flex flex-wrap gap-2">
+            {FILTERS.map(([value, label, count]) => (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={filter === value}
+                onClick={() => show(value, 1)}
+                className="min-h-11 rounded border border-ink/40 px-3 font-semibold hover:border-ink aria-pressed:bg-ink aria-pressed:text-white"
+              >
+                {label} {stats && <span className="font-normal">{stats[count]}</span>}
+              </button>
+            ))}
+          </div>
+        </div>
+        <p role="status" className="wrap-anywhere">
+          {done && <span className="block pt-3 font-semibold">{done}</span>}
+        </p>
+        {problem && (
+          <div className="mt-3 flex flex-wrap items-center gap-3">
+            <Problem>{problem}</Problem>
+            <Button onClick={refresh}>Try again</Button>
+          </div>
+        )}
+        {!shown && !problem && <Waiting>Loading projects…</Waiting>}
+        {shown && projects.length === 0 && (
+          <p className="sheet mt-3 text-xl">
+            {filter === "PENDING"
+              ? "Nothing is waiting. Every project has been reviewed."
+              : "There are none of these yet."}
+          </p>
+        )}
+
+        {open && (
+          <div className="mt-3 grid items-start gap-6 md:grid-cols-[18rem_1fr] lg:grid-cols-[22rem_1fr]">
+            <div className={openId ? "hidden md:block" : ""}>
+              <ul className="space-y-1">
+                {projects.map((project) => (
+                  <li key={project.id}>
+                    <button
+                      type="button"
+                      aria-current={project.id === open.id || undefined}
+                      onClick={() => {
+                        setOpenId(project.id);
+                        setDone(null);
+                        window.scrollTo(0, 0);
+                      }}
+                      className="block w-full bg-white/50 px-4 py-3 text-left hover:bg-white md:aria-[current]:bg-white"
+                    >
+                      <span className="block truncate font-slab text-xl font-semibold">{project.name}</span>
+                      <span className="flex justify-between gap-3 text-base">
+                        <span className="truncate">{project.student.name}</span>
+                        <span className="shrink-0">
+                          {filter === "ALL" ? STATUS_NAMES[project.status] : day(project.createdAt)}
+                        </span>
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+              {shown && shown.pages > 1 && (
+                <nav aria-label="Pages" className="mt-3 flex items-center justify-between gap-2">
+                  <Button look="plain" disabled={page === 1} onClick={() => show(filter, page - 1)}>
+                    Previous
+                  </Button>
+                  <span>
+                    {page} of {shown.pages}
+                  </span>
+                  <Button look="plain" disabled={page === shown.pages} onClick={() => show(filter, page + 1)}>
+                    Next
+                  </Button>
+                </nav>
+              )}
+            </div>
+
+            <div className={openId ? "" : "hidden md:block"}>
+              <button
+                type="button"
+                onClick={() => setOpenId(null)}
+                className="mb-2 min-h-11 font-semibold underline underline-offset-4 md:hidden"
+              >
+                Back to the list
+              </button>
+              <Submission key={open.id} project={open} onReviewed={reviewed} />
+            </div>
+          </div>
+        )}
+      </main>
+    </>
+  );
+}
+
+function Submission({
+  project,
+  onReviewed,
+}: {
+  project: MentorProject;
+  onReviewed: (project: MentorProject) => void;
+}) {
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const waiting = project.status === "PENDING";
+
+  const review = async (status: Status) => {
+    if (status === "REJECTED" && !note.trim()) {
+      setProblem("Write what to change before you reject.");
+      document.getElementById("note")?.focus();
+      return;
+    }
+    setBusy(true);
+    setProblem(null);
+    try {
+      const answer = await api<{ project: MentorProject }>(`/projects/${project.id}/review`, "PATCH", {
+        status,
+        reviewNote: note,
+      });
+      onReviewed(answer.project);
+    } catch (error) {
+      setProblem(messageOf(error));
+    }
+    setBusy(false);
+  };
+
+  return (
+    <article className="sheet">
+      <div className="flex items-start justify-between gap-4">
+        <h2 className="text-3xl leading-tight wrap-anywhere">{project.name}</h2>
+        <Mark status={project.status} />
+      </div>
+      <p className="mt-1 wrap-anywhere text-ink-soft">
+        By {project.student.name}, handed in {day(project.createdAt)}
+      </p>
+      <div className="mt-3">
+        <ProjectLinks project={project} />
+      </div>
+      <p className="mt-4 max-w-prose wrap-anywhere whitespace-pre-line">{project.description}</p>
+      {project.reviewNote && (
+        <p className="mt-4 max-w-prose wrap-anywhere whitespace-pre-line text-pen">
+          {waiting && "Last time: "}
+          {project.reviewNote}
+        </p>
+      )}
+      {waiting && (
+        <div className="mt-6 space-y-4 border-t border-line pt-5">
+          <Field
+            long
+            rows={3}
+            label="Your note"
+            name="note"
+            hint="The student sees it. A rejection needs one."
+            maxLength={1000}
+            value={note}
+            onChange={(event) => {
+              setNote(event.target.value);
+              setProblem(null);
+            }}
+            errors={problem ? [problem] : undefined}
+          />
+          <div className="flex flex-wrap gap-3">
+            <Button disabled={busy} onClick={() => void review("APPROVED")}>
+              Approve
+            </Button>
+            <Button look="pen" disabled={busy} onClick={() => void review("REJECTED")}>
+              Reject
             </Button>
           </div>
+          {busy && <Waiting>Saving…</Waiting>}
         </div>
-      </header>
-      <div className="mx-auto max-w-7xl px-5 py-8 sm:px-8 sm:py-10">
-        <div className="flex flex-wrap items-end justify-between gap-4">
-          <div>
-            <p className="text-sm font-semibold text-indigo-600">OVERVIEW</p>
-            <h1 className="mt-2 text-3xl font-bold tracking-tight">
-              Review dashboard
-            </h1>
-            <p className="mt-2 text-slate-500">
-              Track submissions and help students move forward.
-            </p>
-          </div>
-          <Button variant="secondary" onClick={() => void load()}>
-            <RefreshCw size={15} /> Refresh data
-          </Button>
-        </div>
-        {error && (
-          <div className="mt-6">
-            <Alert>{error}</Alert>
-          </div>
-        )}
-        {message && (
-          <div className="mt-6">
-            <Alert tone="success">{message}</Alert>
-          </div>
-        )}
-        <div className="mt-8 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-          {cards.map((c) => (
-            <div
-              key={c.label}
-              className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm"
-            >
-              <div className="flex items-start justify-between">
-                <p className="text-sm font-medium text-slate-500">{c.label}</p>
-                <span
-                  className={`grid h-9 w-9 place-items-center rounded-xl ${c.color}`}
-                >
-                  <ClipboardCheck size={18} />
-                </span>
-              </div>
-              <p className="mt-4 text-3xl font-bold tracking-tight">
-                {c.value}
-              </p>
-              <p className="mt-1 text-xs text-slate-400">{c.detail}</p>
-            </div>
-          ))}
-        </div>
-        <section className="mt-8 overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
-          <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-100 p-5 sm:px-6">
-            <div>
-              <h2 className="text-lg font-bold">Project submissions</h2>
-              <p className="mt-1 text-sm text-slate-500">
-                Review student work and leave feedback.
-              </p>
-            </div>
-            <div className="flex items-center gap-2">
-              <Search size={16} className="text-slate-400" />
-              <select
-                value={status}
-                onChange={(e) => {
-                  setStatus(e.target.value as "ALL" | Status);
-                  setPage(1);
-                }}
-                className="rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm outline-none focus:border-indigo-400"
-              >
-                <option value="ALL">All statuses</option>
-                <option value="PENDING">Pending</option>
-                <option value="APPROVED">Approved</option>
-                <option value="REJECTED">Rejected</option>
-              </select>
-            </div>
-          </div>
-          {loading ? (
-            <div className="flex justify-center py-20">
-              <LoaderCircle className="animate-spin text-indigo-600" />
-            </div>
-          ) : projects.length === 0 ? (
-            <div className="py-16 text-center">
-              <ClipboardCheck className="mx-auto text-slate-300" size={34} />
-              <p className="mt-3 font-semibold">No projects found</p>
-              <p className="mt-1 text-sm text-slate-500">
-                Try a different status filter or check back later.
-              </p>
-            </div>
-          ) : (
-            <>
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-[900px] border-collapse text-left">
-                  <thead className="bg-slate-50">
-                    <tr>
-                      {[
-                        "Project",
-                        "Student",
-                        "Submitted",
-                        "Status",
-                        "Actions",
-                      ].map((x) => (
-                        <th
-                          key={x}
-                          className="px-5 py-3.5 text-xs font-semibold uppercase tracking-wide text-slate-500"
-                        >
-                          {x}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {projects.map((p) => (
-                      <tr key={p.id} className="align-top hover:bg-slate-50/60">
-                        <td className="max-w-[300px] px-5 py-4">
-                          <p className="font-semibold text-slate-900">
-                            {p.name}
-                          </p>
-                          <p className="mt-1 line-clamp-2 text-xs leading-5 text-slate-500">
-                            {p.description}
-                          </p>
-                          <div className="mt-2 flex gap-3 text-xs">
-                            <a
-                              href={p.repoUrl}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="inline-flex items-center gap-1 font-medium text-indigo-600 hover:underline"
-                            >
-                              Repository <ExternalLink size={11} />
-                            </a>
-                            {p.liveUrl && (
-                              <a
-                                href={p.liveUrl}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="inline-flex items-center gap-1 font-medium text-indigo-600 hover:underline"
-                              >
-                                Live <ExternalLink size={11} />
-                              </a>
-                            )}
-                          </div>
-                          {p.reviewNote && (
-                            <p className="mt-2 max-w-xs text-xs text-slate-500">
-                              Feedback: {p.reviewNote}
-                            </p>
-                          )}
-                        </td>
-                        <td className="px-5 py-4">
-                          <p className="text-sm font-medium">
-                            {p.student.name}
-                          </p>
-                          <p className="mt-1 text-xs text-slate-500">
-                            {p.student.email}
-                          </p>
-                        </td>
-                        <td className="whitespace-nowrap px-5 py-4 text-sm text-slate-500">
-                          {new Date(p.createdAt).toLocaleDateString()}
-                        </td>
-                        <td className="px-5 py-4">
-                          <span
-                            className={`inline-flex rounded-full px-2.5 py-1 text-xs font-semibold ring-1 ring-inset ${style[p.status]}`}
-                          >
-                            {p.status[0] + p.status.slice(1).toLowerCase()}
-                          </span>
-                        </td>
-                        <td className="px-5 py-4">
-                          {p.status === "PENDING" ? (
-                            <div className="flex flex-col items-start gap-2">
-                              <div className="flex gap-2">
-                                <Button
-                                  className="px-3 py-2 text-xs"
-                                  disabled={busyId === p.id}
-                                  onClick={() => void review(p.id, "APPROVED")}
-                                >
-                                  <Check size={14} /> Approve
-                                </Button>
-                                <Button
-                                  variant="danger"
-                                  className="px-3 py-2 text-xs"
-                                  disabled={busyId === p.id}
-                                  onClick={() => {
-                                    setReviewing(
-                                      reviewing === p.id ? null : p.id,
-                                    );
-                                    setNote("");
-                                  }}
-                                >
-                                  <X size={14} /> Reject
-                                </Button>
-                              </div>
-                              {reviewing === p.id && (
-                                <div className="w-64 space-y-2">
-                                  <Textarea
-                                    rows={2}
-                                    value={note}
-                                    onChange={(e) => setNote(e.target.value)}
-                                    maxLength={1000}
-                                    placeholder="Optional feedback for the student"
-                                  />
-                                  <div className="flex gap-2">
-                                    <Button
-                                      variant="danger"
-                                      className="px-3 py-2 text-xs"
-                                      disabled={busyId === p.id}
-                                      onClick={() =>
-                                        void review(p.id, "REJECTED")
-                                      }
-                                    >
-                                      {busyId === p.id ? (
-                                        <LoaderCircle
-                                          className="animate-spin"
-                                          size={13}
-                                        />
-                                      ) : null}{" "}
-                                      Confirm rejection
-                                    </Button>
-                                    <Button
-                                      variant="secondary"
-                                      className="px-3 py-2 text-xs"
-                                      onClick={() => setReviewing(null)}
-                                    >
-                                      Cancel
-                                    </Button>
-                                  </div>
-                                </div>
-                              )}
-                            </div>
-                          ) : (
-                            <span className="text-xs text-slate-400">
-                              Reviewed
-                            </span>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 px-5 py-4 sm:px-6">
-                <p className="text-sm text-slate-500">
-                  Showing {projects.length ? (page - 1) * 8 + 1 : 0}–
-                  {Math.min(page * 8, total)} of {total} projects
-                </p>
-                <div className="flex items-center gap-2">
-                  <Button
-                    variant="secondary"
-                    className="px-3 py-2"
-                    disabled={page <= 1}
-                    onClick={() => setPage((p) => Math.max(1, p - 1))}
-                  >
-                    <ChevronLeft size={16} /> Previous
-                  </Button>
-                  <span className="px-2 text-sm text-slate-500">
-                    Page {page} of {totalPages}
-                  </span>
-                  <Button
-                    variant="secondary"
-                    className="px-3 py-2"
-                    disabled={page >= totalPages}
-                    onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                  >
-                    Next <ChevronRight size={16} />
-                  </Button>
-                </div>
-              </div>
-            </>
-          )}
-        </section>
-        <p className="mt-5 text-center text-xs text-slate-400">
-          Dashboard data, filters, pagination, and statistics are served by the
-          API.
-        </p>
-      </div>
-    </main>
+      )}
+    </article>
   );
 }

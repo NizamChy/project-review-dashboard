@@ -1,228 +1,150 @@
+import type { ProjectStatus } from "@prisma/client";
 import { Router } from "express";
-import { Prisma, ProjectStatus, Role } from "@prisma/client";
 import { z } from "zod";
-import { prisma } from "../lib/prisma";
+import { isDuplicate, prisma } from "../lib/prisma";
+import { isWebAddress, readRepo } from "../lib/repo";
 import { requireAuth, requireRole } from "../middleware/auth";
 
 const router = Router();
 router.use(requireAuth);
+
 const submitSchema = z.object({
-  name: z
-    .string()
-    .trim()
-    .min(3, "Project name must be at least 3 characters.")
-    .max(120),
+  name: z.string().trim().min(3, "Use at least 3 characters.").max(120),
   repoUrl: z
     .string()
     .trim()
-    .url("Enter a valid repository URL.")
     .max(500)
-    .refine((value) => {
-      try {
-        const u = new URL(value);
-        return ["github.com", "gitlab.com", "bitbucket.org"].includes(
-          u.hostname.toLowerCase(),
-        );
-      } catch {
-        return false;
-      }
-    }, "Repository must be hosted on GitHub, GitLab, or Bitbucket."),
+    .refine(readRepo, "Paste the link of a repository on GitHub, GitLab or Bitbucket."),
   liveUrl: z
-    .union([z.string().trim().url().max(500), z.literal("")])
-    .optional(),
-  description: z
     .string()
     .trim()
-    .min(30, "Description must be at least 30 characters.")
-    .max(3000),
-});
-const reviewSchema = z.object({
-  status: z.enum(["APPROVED", "REJECTED"]),
-  reviewNote: z.string().trim().max(1000).optional().default(""),
+    .max(500)
+    .refine((value) => !value || isWebAddress(value), "Start the link with https://")
+    .optional(),
+  description: z.string().trim().min(30, "Write at least 30 characters.").max(3000),
 });
 
-router.post("/", requireRole(Role.STUDENT), async (req, res, next) => {
+const reviewSchema = z
+  .object({
+    status: z.enum(["APPROVED", "REJECTED"]),
+    reviewNote: z.string().trim().max(1000).default(""),
+  })
+  .refine(({ status, reviewNote }) => status === "APPROVED" || reviewNote);
+
+const listSchema = z.object({
+  page: z.coerce.number().int().min(1).catch(1),
+  limit: z.coerce.number().int().min(1).max(50).catch(10),
+  status: z.enum(["ALL", "PENDING", "APPROVED", "REJECTED"]).default("ALL"),
+});
+
+const shown = {
+  id: true,
+  name: true,
+  repoUrl: true,
+  liveUrl: true,
+  description: true,
+  status: true,
+  reviewNote: true,
+  reviewedAt: true,
+  createdAt: true,
+} as const;
+
+/** A mentor sees who made a project. The demo mentor account is public, so never add the email here. */
+const shownToMentor = { ...shown, student: { select: { name: true } } } as const;
+
+router.post("/", requireRole("STUDENT"), async (req, res) => {
+  const parsed = submitSchema.safeParse(req.body);
+  if (!parsed.success)
+    return res
+      .status(400)
+      .json({ message: "Some answers need a change.", errors: z.flattenError(parsed.error).fieldErrors });
+
+  const { name, description, liveUrl } = parsed.data;
+  const repoUrl = readRepo(parsed.data.repoUrl)!;
+  const repoUrlNormalized = repoUrl.toLowerCase();
+  const studentId = req.user!.id;
+  const details = { name, description, repoUrl, liveUrl: liveUrl || null };
+
+  // A rejected project goes back in the queue. The mentor's last note stays with it.
+  const again = await prisma.project.updateManyAndReturn({
+    where: { repoUrlNormalized, studentId, status: "REJECTED" },
+    data: { ...details, status: "PENDING", createdAt: new Date() },
+    select: shown,
+  });
+  if (again[0]) return res.json({ project: again[0] });
+
   try {
-    const parsed = submitSchema.safeParse(req.body);
-    if (!parsed.success)
-      return res.status(400).json({
-        message: "Please correct the submission details.",
-        errors: parsed.error.flatten().fieldErrors,
-      });
-    const repoUrl = parsed.data.repoUrl.replace(/\/$/, "");
-    const repoUrlNormalized = repoUrl.toLowerCase();
-    const existing = await prisma.project.findUnique({
-      where: { repoUrlNormalized },
-      select: { id: true },
-    });
-    if (existing)
-      return res
-        .status(409)
-        .json({ message: "This repository has already been submitted." });
     const project = await prisma.project.create({
-      data: {
-        name: parsed.data.name,
-        repoUrl,
-        repoUrlNormalized,
-        liveUrl: parsed.data.liveUrl || null,
-        description: parsed.data.description,
-        studentId: req.user!.id,
-      },
-      select: {
-        id: true,
-        name: true,
-        repoUrl: true,
-        liveUrl: true,
-        description: true,
-        status: true,
-        createdAt: true,
-      },
+      data: { ...details, repoUrlNormalized, studentId },
+      select: shown,
     });
-    return res.status(201).json({ project });
+    res.status(201).json({ project });
   } catch (error) {
-    if (
-      error instanceof Prisma.PrismaClientKnownRequestError &&
-      error.code === "P2002"
-    )
-      return res
-        .status(409)
-        .json({ message: "This repository has already been submitted." });
-    next(error);
+    if (!isDuplicate(error)) throw error;
+    res.status(409).json({ message: "This repository has already been handed in." });
   }
 });
 
-router.get("/mine", requireRole(Role.STUDENT), async (req, res, next) => {
-  try {
-    const projects = await prisma.project.findMany({
-      where: { studentId: req.user!.id },
-      orderBy: { createdAt: "desc" },
-      select: {
-        id: true,
-        name: true,
-        repoUrl: true,
-        liveUrl: true,
-        description: true,
-        status: true,
-        reviewNote: true,
-        reviewedAt: true,
-        createdAt: true,
-      },
-    });
-    res.json({ projects });
-  } catch (error) {
-    next(error);
-  }
+router.get("/mine", requireRole("STUDENT"), async (req, res) => {
+  const projects = await prisma.project.findMany({
+    where: { studentId: req.user!.id },
+    orderBy: { createdAt: "desc" },
+    select: shown,
+  });
+  res.json({ projects });
 });
 
-router.get("/stats", requireRole(Role.MENTOR), async (_req, res, next) => {
-  try {
-    const grouped = await prisma.project.groupBy({
-      by: ["status"],
-      _count: { _all: true },
-    });
-    const counts = { total: 0, pending: 0, approved: 0, rejected: 0 };
-    for (const item of grouped) {
-      counts.total += item._count._all;
-      if (item.status === ProjectStatus.PENDING)
-        counts.pending = item._count._all;
-      if (item.status === ProjectStatus.APPROVED)
-        counts.approved = item._count._all;
-      if (item.status === ProjectStatus.REJECTED)
-        counts.rejected = item._count._all;
-    }
-    res.json({ stats: counts });
-  } catch (error) {
-    next(error);
-  }
+router.get("/stats", requireRole("MENTOR"), async (_req, res) => {
+  const groups = await prisma.project.groupBy({ by: ["status"], _count: true });
+  const count = (status: ProjectStatus) => groups.find((group) => group.status === status)?._count ?? 0;
+  const [pending, approved, rejected] = [count("PENDING"), count("APPROVED"), count("REJECTED")];
+  res.json({ stats: { total: pending + approved + rejected, pending, approved, rejected } });
 });
 
-router.get("/", requireRole(Role.MENTOR), async (req, res, next) => {
-  try {
-    const page = Math.max(
-      1,
-      Number.parseInt(String(req.query.page ?? "1"), 10) || 1,
-    );
-    const limit = Math.min(
-      50,
-      Math.max(1, Number.parseInt(String(req.query.limit ?? "10"), 10) || 10),
-    );
-    const rawStatus = String(req.query.status ?? "ALL").toUpperCase();
-    if (!["ALL", "PENDING", "APPROVED", "REJECTED"].includes(rawStatus))
-      return res.status(400).json({ message: "Invalid status filter." });
-    const status =
-      rawStatus === "ALL" ? undefined : (rawStatus as ProjectStatus);
-    const where: Prisma.ProjectWhereInput = status ? { status } : {};
-    const [projects, total] = await prisma.$transaction([
-      prisma.project.findMany({
-        where,
-        skip: (page - 1) * limit,
-        take: limit,
-        orderBy: { createdAt: "desc" },
-        include: { student: { select: { id: true, name: true, email: true } } },
-      }),
-      prisma.project.count({ where }),
-    ]);
-    res.json({
-      projects,
-      pagination: {
-        page,
-        limit,
-        total,
-        totalPages: Math.max(1, Math.ceil(total / limit)),
-      },
-    });
-  } catch (error) {
-    next(error);
-  }
+router.get("/", requireRole("MENTOR"), async (req, res) => {
+  const parsed = listSchema.safeParse(req.query);
+  if (!parsed.success) return res.status(400).json({ message: "There is no such status." });
+  const { page, limit, status } = parsed.data;
+  const where = status === "ALL" ? {} : { status };
+  const [projects, total] = await prisma.$transaction([
+    prisma.project.findMany({
+      where,
+      skip: (page - 1) * limit,
+      take: limit,
+      // Whoever has waited longest is reviewed first.
+      orderBy: [{ createdAt: status === "PENDING" ? "asc" : "desc" }, { id: "asc" }],
+      select: shownToMentor,
+    }),
+    prisma.project.count({ where }),
+  ]);
+  res.json({
+    projects,
+    pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+  });
 });
 
-router.patch(
-  "/:id/review",
-  requireRole(Role.MENTOR),
-  async (req, res, next) => {
-    try {
-      const parsed = reviewSchema.safeParse(req.body);
-      if (!parsed.success)
-        return res.status(400).json({
-          message:
-            "Choose Approved or Rejected and provide a valid review note.",
-        });
+router.patch("/:id/review", requireRole("MENTOR"), async (req, res) => {
+  const parsed = reviewSchema.safeParse(req.body);
+  if (!parsed.success)
+    return res
+      .status(400)
+      .json({ message: "Approve the project, or reject it with a note of up to 1000 characters." });
+  const id = String(req.params.id);
+  // Asking for "still pending" in the update itself keeps two mentors from both deciding.
+  const [project] = await prisma.project.updateManyAndReturn({
+    where: { id, status: "PENDING" },
+    data: {
+      status: parsed.data.status,
+      reviewNote: parsed.data.reviewNote || null,
+      reviewedAt: new Date(),
+    },
+    select: shownToMentor,
+  });
+  if (project) return res.json({ project });
+  const exists = await prisma.project.count({ where: { id } });
+  res
+    .status(exists ? 409 : 404)
+    .json({ message: exists ? "This project has already been reviewed." : "This project no longer exists." });
+});
 
-      // const project = await prisma.project.findUnique({
-      //   where: { id: req.params.id },
-      // });
-
-      const projectId = req.params.id;
-
-      if (typeof projectId !== "string") {
-        return res.status(400).json({
-          message: "Invalid project ID.",
-        });
-      }
-
-      const project = await prisma.project.findUnique({
-        where: { id: projectId },
-      });
-
-      if (!project)
-        return res.status(404).json({ message: "Project not found." });
-      if (project.status !== ProjectStatus.PENDING)
-        return res
-          .status(409)
-          .json({ message: "This project has already been reviewed." });
-      const updated = await prisma.project.update({
-        where: { id: project.id },
-        data: {
-          status: parsed.data.status,
-          reviewNote: parsed.data.reviewNote || null,
-          reviewedAt: new Date(),
-        },
-        include: { student: { select: { id: true, name: true, email: true } } },
-      });
-      res.json({ project: updated });
-    } catch (error) {
-      next(error);
-    }
-  },
-);
 export default router;

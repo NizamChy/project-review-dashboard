@@ -8,8 +8,7 @@ async function main() {
   const name = process.env.ADMIN_NAME ?? "Dashboard Admin";
   const email = (process.env.ADMIN_EMAIL ?? "admin@example.com").toLowerCase();
   const password = process.env.ADMIN_PASSWORD ?? "ChangeMe123!";
-  if (password.length < 10)
-    throw new Error("ADMIN_PASSWORD must be at least 10 characters.");
+  if (password.length < 10) throw new Error("ADMIN_PASSWORD must be at least 10 characters.");
   const passwordHash = await bcrypt.hash(password, 12);
   await prisma.user.upsert({
     where: { email },
