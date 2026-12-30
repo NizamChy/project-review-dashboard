@@ -1,102 +1,78 @@
-import type {
-  ButtonHTMLAttributes,
-  InputHTMLAttributes,
-  TextareaHTMLAttributes,
-} from "react";
-import { clsx } from "clsx";
+import type { ComponentProps } from "react";
+import { STATUS_NAMES, type Status } from "@/lib/projects";
+
+const looks = {
+  main: "bg-ink text-white hover:bg-[#2c4070]",
+  plain: "border border-ink/40 bg-white text-ink hover:border-ink",
+  pen: "border border-pen bg-white text-pen hover:bg-pen hover:text-white",
+};
+
+export const buttonLook = (look: keyof typeof looks = "main") =>
+  `inline-flex min-h-11 items-center justify-center rounded px-5 py-2 text-center font-semibold disabled:opacity-60 ${looks[look]}`;
+
 export function Button({
-  className,
-  variant = "primary",
+  look,
+  className = "",
   ...props
-}: ButtonHTMLAttributes<HTMLButtonElement> & {
-  variant?: "primary" | "secondary" | "danger" | "ghost";
-}) {
-  const variants = {
-    primary:
-      "bg-indigo-600 text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60",
-    secondary:
-      "border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-60",
-    danger: "bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-60",
-    ghost: "text-slate-600 hover:bg-slate-100",
+}: ComponentProps<"button"> & { look?: keyof typeof looks }) {
+  return <button type="button" {...props} className={`${buttonLook(look)} ${className}`} />;
+}
+
+type FieldProps = { label: string; name: string; hint?: string; errors?: string[] } & (
+  ({ long?: false } & ComponentProps<"input">) | ({ long: true } & ComponentProps<"textarea">)
+);
+
+/** A question of a form, with its hint or what is wrong with the answer. */
+export function Field({ label, hint, errors, ...input }: FieldProps) {
+  const { name } = input;
+  const shared = {
+    id: name,
+    "aria-invalid": !!errors,
+    "aria-describedby": errors || hint ? `${name}-hint` : undefined,
+    className: `mt-1 block w-full rounded border bg-white px-3 py-2 ${errors ? "border-pen" : "border-ink/50"}`,
   };
+  let box;
+  if (input.long) {
+    const { long: _, ...rest } = input;
+    box = <textarea rows={5} {...rest} {...shared} />;
+  } else {
+    const { long: _, ...rest } = input;
+    box = <input {...rest} {...shared} />;
+  }
   return (
-    <button
-      className={clsx(
-        "inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold transition focus:outline-none focus:ring-4 focus:ring-indigo-100",
-        variants[variant],
-        className,
-      )}
-      {...props}
-    />
-  );
-}
-export function Input(props: InputHTMLAttributes<HTMLInputElement>) {
-  return (
-    <input
-      {...props}
-      className={clsx(
-        "w-full rounded-xl border border-slate-200 bg-white px-3.5 py-3 text-sm outline-none transition placeholder:text-slate-400 focus:border-indigo-400 focus:ring-4 focus:ring-indigo-50",
-        props.className,
-      )}
-    />
-  );
-}
-export function Textarea(props: TextareaHTMLAttributes<HTMLTextAreaElement>) {
-  return (
-    <textarea
-      {...props}
-      className={clsx(
-        "w-full resize-y rounded-xl border border-slate-200 bg-white px-3.5 py-3 text-sm outline-none transition placeholder:text-slate-400 focus:border-indigo-400 focus:ring-4 focus:ring-indigo-50",
-        props.className,
-      )}
-    />
-  );
-}
-export function Field({
-  label,
-  hint,
-  error,
-  children,
-}: {
-  label: string;
-  hint?: string;
-  error?: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <div className="space-y-2">
-      <label className="block text-sm font-semibold text-slate-700">
+    <div>
+      <label htmlFor={name} className="font-semibold">
         {label}
       </label>
-      {children}
-      {error ? (
-        <p className="text-xs text-rose-600">{error}</p>
-      ) : hint ? (
-        <p className="text-xs text-slate-500">{hint}</p>
-      ) : null}
+      {box}
+      {(errors || hint) && (
+        <p id={`${name}-hint`} className={`mt-1 text-base ${errors ? "text-pen" : "text-ink-soft"}`}>
+          {errors?.[0] ?? hint}
+        </p>
+      )}
     </div>
   );
 }
-export function Alert({
-  children,
-  tone = "error",
-}: {
-  children: React.ReactNode;
-  tone?: "error" | "success" | "info";
-}) {
+
+export function Problem({ children }: { children: React.ReactNode }) {
   return (
-    <div
-      role="alert"
-      className={clsx(
-        "rounded-xl border px-4 py-3 text-sm",
-        tone === "error"
-          ? "border-rose-200 bg-rose-50 text-rose-700"
-          : tone === "success"
-            ? "border-emerald-200 bg-emerald-50 text-emerald-700"
-            : "border-indigo-100 bg-indigo-50 text-indigo-700",
-      )}
-    >
+    <p role="alert" className="border-l-4 border-pen bg-pen/5 px-4 py-2 text-pen">
       {children}
-    </div>
+    </p>
+  );
+}
+
+const marks: Record<Status, string> = {
+  PENDING: "border-ink-soft text-ink-soft",
+  APPROVED: "border-pass text-pass -rotate-3",
+  REJECTED: "border-pen text-pen -rotate-3",
+};
+
+/** The status, like the stamp on a marked paper. */
+export function Mark({ status }: { status: Status }) {
+  return (
+    <span className={`inline-block rounded border-2 px-2 font-slab text-base font-semibold ${marks[status]}`}>
+      {STATUS_NAMES[status]}
+    </span>
   );
 }

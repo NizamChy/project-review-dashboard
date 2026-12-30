@@ -1,61 +1,74 @@
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000/api";
-export type ApiError = Error & {
-  fields?: Record<string, string[]>;
-  status?: number;
-};
-export async function api<T>(
-  path: string,
-  options: RequestInit = {},
-): Promise<T> {
-  const token =
-    typeof window !== "undefined" ? localStorage.getItem("pr_token") : null;
-  const headers = new Headers(options.headers);
-  if (options.body && !headers.has("Content-Type"))
-    headers.set("Content-Type", "application/json");
-  if (token) headers.set("Authorization", `Bearer ${token}`);
-  let response: Response;
-  try {
-    response = await fetch(`${API_URL}${path}`, {
-      ...options,
-      headers,
-      cache: "no-store",
-    });
-  } catch {
-    throw Object.assign(
-      new Error("Could not reach the API. Make sure the backend is running."),
-      { status: 0 },
-    );
+const TOKEN = "pr_token";
+const USER = "pr_user";
+
+export interface User {
+  name: string;
+  role: "STUDENT" | "MENTOR";
+}
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    /** What is wrong with each answer of a form. */
+    readonly fields: Record<string, string[]> = {},
+  ) {
+    super(message);
   }
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok)
-    throw Object.assign(new Error(data.message ?? "Request failed."), {
-      status: response.status,
-      fields: data.errors,
-    });
-  return data as T;
 }
-export function saveSession(data: {
-  token: string;
-  user: { id: string; name: string; email: string; role: "STUDENT" | "MENTOR" };
-}) {
-  localStorage.setItem("pr_token", data.token);
-  localStorage.setItem("pr_user", JSON.stringify(data.user));
-}
-export function readUser() {
-  if (typeof window === "undefined") return null;
+
+export const homeOf = (user: User) => (user.role === "MENTOR" ? "/dashboard" : "/submit");
+
+export const readUser = (): User | null => {
   try {
-    return JSON.parse(localStorage.getItem("pr_user") ?? "null") as {
-      id: string;
-      name: string;
-      email: string;
-      role: "STUDENT" | "MENTOR";
-    } | null;
+    const user = JSON.parse(localStorage.getItem(USER) ?? "null");
+    return localStorage.getItem(TOKEN) && typeof user?.name === "string" ? user : null;
   } catch {
     return null;
   }
+};
+
+const forgetUser = () => {
+  localStorage.removeItem(TOKEN);
+  localStorage.removeItem(USER);
+};
+
+export const logOut = () => {
+  forgetUser();
+  window.location.assign("/login");
+};
+
+export async function api<T>(path: string, method = "GET", body?: unknown): Promise<T> {
+  const token = path.startsWith("/auth/") ? null : localStorage.getItem(TOKEN);
+  const response = await fetch(API_URL + path, {
+    method,
+    headers: {
+      ...(body ? { "Content-Type": "application/json" } : {}),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: body ? JSON.stringify(body) : undefined,
+    cache: "no-store",
+  }).catch(() => {
+    throw new ApiError("The server cannot be reached. Check your connection and try again.");
+  });
+  const data = await response.json().catch(() => ({}));
+  if (response.ok) return data;
+  if (response.status === 401 && token) {
+    forgetUser();
+    window.location.assign("/login?ended");
+  }
+  throw new ApiError(data.message ?? "Something went wrong on the server. Try again.", data.errors);
 }
-export function signOut() {
-  localStorage.removeItem("pr_token");
-  localStorage.removeItem("pr_user");
-  window.location.href = "/login";
-}
+
+export const enter = async (path: "/auth/login" | "/auth/signup", answers: object) => {
+  const { token, user } = await api<{ token: string; user: User }>(path, "POST", answers);
+  localStorage.setItem(TOKEN, token);
+  localStorage.setItem(USER, JSON.stringify(user));
+  return user;
+};
+
+/** The server sleeps when nobody uses it. This wakes it while someone is still typing. */
+export const wakeServer = () => void fetch(`${API_URL}/health`).catch(() => {});
+
+export const messageOf = (error: unknown) =>
+  error instanceof Error ? error.message : "Something went wrong. Try again.";
