@@ -1,6 +1,9 @@
 import { Prisma, PrismaClient } from "@prisma/client";
+import { withPatience } from "./patience";
 
-export const prisma = new PrismaClient();
+const address = process.env.DATABASE_URL;
+
+export const prisma = new PrismaClient(address ? { datasourceUrl: withPatience(address) } : undefined);
 
 /** True when the database refused a value that has to be unique. */
 export const isDuplicate = (error: unknown) =>
